@@ -11,7 +11,7 @@
 
 import OAuthProvider, { type AuthRequest, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createMcpHandler } from "agents/mcp";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 
 // ============================================================================
@@ -1351,59 +1351,14 @@ function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
 
 const oauthProvider = new OAuthProvider({
   apiRoute: "/mcp",
-  apiHandler: {
-    fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: UserAuthProps }): Promise<Response> {
+    apiHandler: {
+    async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: UserAuthProps }): Promise<Response> {
       const server = createInstagramMcpServer(env, ctx.props);
-      return createMcpHandler(server, { route: "/mcp" })(request, env, ctx);
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+      await server.connect(transport);
+      return transport.handleRequest(request);
     },
   },
-  defaultHandler: MetaOAuthHandler,
-  authorizeEndpoint: "/authorize",
-  tokenEndpoint: "/token",
-  clientRegistrationEndpoint: "/register",
-});
-
-export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return oauthProvider.fetch(request, env, ctx);
-  },
-
-  /**
-   * Free Cloudflare Cron Trigger (runs nightly at 11:25 PM IST) to archive followers & expiring 24h Stories
-   * into free Cloudflare D1 for every registered office account.
-   */
-  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    if (!env.HISTORY_DB) return;
-    await ensureD1Schema(env.HISTORY_DB);
-    const rows = await env.HISTORY_DB.prepare(`SELECT ig_account_id, username, page_access_token FROM cron_accounts LIMIT 10`).all<{
-      ig_account_id: string;
-      username: string;
-      page_access_token: string;
-    }>();
-
-    for (const row of rows.results || []) {
-      const acct: LinkedInstagramAccount = {
-        igAccountId: row.ig_account_id,
-        username: row.username,
-        pageId: "",
-        pageName: "",
-        pageAccessToken: row.page_access_token,
-      };
-      const fakeProps: UserAuthProps = {
-        metaUserId: "cron",
-        metaUserName: "cron",
-        userAccessToken: row.page_access_token,
-        tokenExpiresAt: Date.now() + 86_400_000,
-        accounts: [acct],
-        adAccounts: [],
-        defaultIgAccountId: acct.igAccountId,
-      };
-      const client = new MetaGraphClient(fakeProps, env.META_GRAPH_VERSION);
-      try {
-        await captureAccountSnapshot(env.HISTORY_DB, acct, client);
-      } catch {
-        // Skip expired tokens cleanly without crashing other accounts
-      }
-    }
-  },
-};
