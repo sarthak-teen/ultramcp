@@ -1,0 +1,25 @@
+{
+  "name": "insta-ultra-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "META_GRAPH_VERSION": "v27.0"
+  },
+  "triggers": {
+    "crons": ["25 18 * * *"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "HISTORY_DB",
+      "database_name": "insta-ultra-history",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ]
+}
