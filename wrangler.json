@@ -1,25 +1,29 @@
 {
-  "name": "insta-ultra-mcp",
+  "name": "ultramcp",
   "main": "src/index.ts",
   "compatibility_date": "2026-06-11",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
   "vars": {
     "META_GRAPH_VERSION": "v27.0"
   },
   "triggers": {
-    "crons": ["25 18 * * *"]
+    "crons": [
+      "25 18 * * *"
+    ]
   },
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+      "id": "70fe5bab78d1495f8aed1243e698dbec"
     }
   ],
   "d1_databases": [
     {
       "binding": "HISTORY_DB",
-      "database_name": "insta-ultra-history",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+      "database_name": "ultramcp-history",
+      "database_id": "e221f5d0-149d-48c0-bb87-c14846ac67b2"
     }
   ]
 }
