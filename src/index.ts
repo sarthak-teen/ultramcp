@@ -1,24 +1,32 @@
 /**
- * UltraMCP v2.0 — Ultimate 100% Free Multi-User Team Instagram + Ads MCP Server
+ * UltraMCP v3.0 — Ultimate 100% Free Multi-User Team Instagram + Ads + Automation MCP Server
+ * + Isolated Read-Only NEO Meme & Trend Module (/neo-mcp & /neo/*)
+ *
  * Stack: Cloudflare Workers (Free) + OAuth 2.1 + KV (Free) + D1 SQLite (Free) + Cron (Free) + Meta Graph/Marketing API v27.0
  *
- * Place this file at `src/index.ts`. Every office team member connects the SAME `/mcp` URL in
- * Gemini Developer Mode / Custom Apps and signs in with their OWN Facebook/Instagram account.
- *
- * Includes 30 tools (26 read/intelligence + 4 guarded actions), 5 pre-built prompts,
- * 50-subrequest safety guards, v27.0 next-gen metrics, Paid Ads read, and D1 infinite history.
+ * Place these 3 files in `src/` on GitHub:
+ *  - src/index.ts (this file)
+ *  - src/v3-automation-module.ts (V3.0 Comment Auto-DM, 24/7 Sales Bot, WhatsApp handoff, DM config, Reel Watch & Listen, Safe Ad Controls)
+ *  - src/neo-meme-module.ts (100% isolated READ-ONLY NEO Island Meme & Trend module)
  */
 
 import OAuthProvider, { type AuthRequest, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
+import { handleNeoRequest, type NeoEnv } from "./neo-meme-module";
+import {
+  checkTokenExpiryAlerts,
+  handleMetaWebhook,
+  registerV3Tools,
+  type V3Env,
+} from "./v3-automation-module";
 
 // ============================================================================
 // 1. TYPES & CONSTANTS
 // ============================================================================
 
-export interface Env {
+export interface Env extends NeoEnv, V3Env {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
   /** Optional free Cloudflare D1 database for infinite history (bypasses Meta's 24h Story & 90d insight limits) */
@@ -82,7 +90,7 @@ const DEFAULT_GRAPH_VERSION = "v27.0";
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const GUARDED_WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
-// In Meta App Development Mode, ALL office team members added as Testers/Developers get full access immediately for ₹0.
+// In Meta App Standard Access / Development Mode, own + Tester accounts get full access for ₹0 (zero Business Verification).
 const META_OAUTH_SCOPES = [
   "instagram_basic",
   "instagram_manage_insights",
@@ -93,6 +101,7 @@ const META_OAUTH_SCOPES = [
   "pages_read_engagement",
   "business_management",
   "ads_read",
+  "ads_management",
 ].join(",");
 
 // ============================================================================
@@ -160,7 +169,7 @@ class MetaGraphClient {
         warning: "Your 60-day Meta token expired. Disconnect and reconnect this MCP app in Gemini.",
       };
     }
-    if (daysRemaining <= 7) {
+    if (daysRemaining <= 10) {
       return {
         valid: true,
         daysRemaining,
@@ -235,11 +244,6 @@ class MetaGraphClient {
     return items.slice(0, maxItems);
   }
 
-  /**
-   * 50-subrequest-safe v27.0 Media Insights fetcher.
-   * Uses max 2 subrequests per media item (core batch + Reels watch time) so bulk audits never hit
-   * Cloudflare Workers Free Tier's 50-subrequest limit.
-   */
   async getMediaInsightsSafe(
     mediaId: string,
     mediaType: string,
@@ -255,7 +259,6 @@ class MetaGraphClient {
       ? ["views", "reach", "replies", "shares", "navigation", "total_interactions"]
       : ["views", "reach", "saved", "shares", "likes", "comments", "total_interactions"];
 
-    // Subrequest 1: Core metrics batch
     try {
       const res = await this.request<{ data?: Array<{ name: string; values?: Array<{ value: number }> }> }>(
         `${mediaId}/insights`,
@@ -267,7 +270,6 @@ class MetaGraphClient {
         if (typeof val === "number") metrics[item.name] = val;
       }
     } catch (err) {
-      // Compact 1-call safe fallback (views, reach, saved, shares)
       try {
         const fallbackMetrics = isStory ? "views,reach,replies" : "views,reach,saved,shares";
         const res = await this.request<{ data?: Array<{ name: string; values?: Array<{ value: number }> }> }>(
@@ -284,7 +286,6 @@ class MetaGraphClient {
       }
     }
 
-    // Subrequest 2: Format-specific bonus metrics (Reels watch time / Story link_clicks)
     if (isReel) {
       try {
         const res = await this.request<{ data?: Array<{ name: string; values?: Array<{ value: number }> }> }>(
@@ -297,7 +298,7 @@ class MetaGraphClient {
           if (typeof val === "number") metrics[item.name] = val;
         }
       } catch {
-        // Non-fatal: some older videos don't return Reel watch time
+        // Non-fatal
       }
     } else if (isStory) {
       try {
@@ -309,7 +310,7 @@ class MetaGraphClient {
         const val = res.data?.[0]?.values?.[0]?.value;
         if (typeof val === "number") metrics.link_clicks = val;
       } catch {
-        // Non-fatal: link_clicks only present on stories with link stickers
+        // Non-fatal
       }
     }
 
@@ -416,7 +417,6 @@ async function captureAccountSnapshot(
     { accessToken: acct.pageAccessToken }
   );
 
-  // Register account for nightly Cron archiving
   await db
     .prepare(
       `INSERT OR REPLACE INTO cron_accounts (ig_account_id, username, page_access_token, updated_at) VALUES (?, ?, ?, ?)`
@@ -432,7 +432,6 @@ async function captureAccountSnapshot(
     .bind(today, acct.igAccountId, acct.username, profile.followers_count ?? 0, profile.media_count ?? 0)
     .run();
 
-  // Archive active 24h Stories before Meta deletes them
   let archived = 0;
   try {
     const stories = await client.paginate<MediaItem>(
@@ -467,7 +466,7 @@ async function captureAccountSnapshot(
       archived++;
     }
   } catch {
-    // Non-fatal if no stories or permission missing
+    // Non-fatal
   }
 
   return { date: today, followers: profile.followers_count ?? 0, stories_archived: archived };
@@ -498,7 +497,6 @@ async function exchangeMetaCode(code: string, redirectUri: string, env: Env) {
     throw new Error(shortJson.error?.message || "Failed to exchange Meta OAuth code.");
   }
 
-  // Upgrade to 60-day long-lived token
   const longUrl = new URL(`https://graph.facebook.com/${v}/oauth/access_token`);
   longUrl.searchParams.set("grant_type", "fb_exchange_token");
   longUrl.searchParams.set("client_id", env.META_APP_ID);
@@ -581,13 +579,14 @@ const MetaOAuthHandler = {
 
     if (url.pathname === "/" || url.pathname === "/health") {
       return renderHtml(
-        "UltraMCP v2.0",
-        `<span class="badge">Team Edition · 100% Free · v2.0</span>
+        "UltraMCP v3.0",
+        `<span class="badge">Team Edition · 100% Free · v3.0</span>
          <h1>UltraMCP for Gemini</h1>
-         <p>Multi-user Instagram + Meta Ads MCP server with per-user OAuth 2.1 isolation and infinite D1 history.</p>
+         <p>Multi-user Instagram + Meta Ads + V3.0 Automation MCP server with per-user OAuth 2.1 isolation and infinite D1 history.</p>
          <ul>
            <li><strong>MCP URL:</strong> <code>${url.origin}/mcp</code></li>
-           <li><strong>Capabilities:</strong> 30 tools (v27.0 Insights, Reels, Stories, DMs, Comments, Competitors, Paid Ads, Publishing, D1 History)</li>
+           <li><strong>Meta Webhook:</strong> <code>${url.origin}/webhook/meta</code></li>
+           <li><strong>Capabilities:</strong> 39 tools (30 V2.0 Analytics/Ads + 9 V3.0 Auto-DM, Sales Bot, Reel Watch & Listen, Safe Ad Controls)</li>
            <li><strong>D1 Infinite History:</strong> ${env.HISTORY_DB ? "Enabled" : "Optional (not bound yet)"}</li>
          </ul>
          <p class="note">Paste the MCP URL into Gemini Custom Connectors → + Custom → Sign in with your own Facebook/Instagram account.</p>`
@@ -614,13 +613,13 @@ const MetaOAuthHandler = {
 
       return renderHtml(
         "Connect Instagram to Gemini",
-        `<span class="badge">UltraMCP v2.0 · Team OAuth</span>
+        `<span class="badge">UltraMCP v3.0 · Team OAuth</span>
          <h1>Connect Your Instagram Account</h1>
          <p>Sign in with your Facebook account linked to your Instagram Business or Creator profiles. Only <strong>your own</strong> accounts will be accessible in your Gemini chats.</p>
          <ul>
            <li>v27.0 Insights (views, viewers, follower vs non-follower, demographics)</li>
            <li>Reels, Posts, Carousels, Stories, Comments, DMs & Paid Ads</li>
-           <li>Competitor discovery, hook audits & confirmation-gated publishing</li>
+           <li>V3.0 Post-Aware Comment Auto-DM, 24/7 Sales Bot & Safe Ad Controls</li>
          </ul>
          <a class="btn" href="${loginUrl.toString()}">Continue with Facebook / Instagram</a>
          <p class="note">Encrypted per-user session · Revoke anytime in Gemini Connected Apps</p>`
@@ -666,7 +665,6 @@ const MetaOAuthHandler = {
           defaultIgAccountId: accounts[0].igAccountId,
         };
 
-        // If D1 is bound, register accounts for nightly automated snapshots
         if (env.HISTORY_DB) {
           try {
             await ensureD1Schema(env.HISTORY_DB);
@@ -701,17 +699,17 @@ const MetaOAuthHandler = {
 };
 
 // ============================================================================
-// 5. MCP SERVER — 30 TOOLS + 5 PRE-BUILT PROMPTS
+// 5. MCP SERVER — 30 V2.0 TOOLS (UNTOUCHED) + 9 V3.0 TOOLS + 5 PROMPTS
 // ============================================================================
 
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (err: unknown) => ({
-  isError: true,
+  isError: true as const,
   content: [{ type: "text" as const, text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }, null, 2) }],
 });
 
 function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
-  const server = new McpServer({ name: "UltraMCP v2.0", version: "2.0.0" });
+  const server = new McpServer({ name: "UltraMCP v3.0", version: "3.0.0" });
   const getClient = () => {
     if (!props) throw new Error("Not authenticated. Please reconnect in Gemini.");
     return new MetaGraphClient(props, env.META_GRAPH_VERSION);
@@ -822,7 +820,7 @@ function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
         const list = metrics?.length
           ? metrics
           : ["views", "total_views", "viewers", "reach", "accounts_engaged", "total_interactions", "profile_views", "website_clicks", "active_follower_count", "follows_and_unfollows"];
-        const chunks = MetaGraphClient.buildDateChunks(sinceDate, untilDate, 28).slice(0, 3); // cap at 3 chunks (84d) for subrequest safety
+        const chunks = MetaGraphClient.buildDateChunks(sinceDate, untilDate, 28).slice(0, 3);
         const results = [];
         for (const c of chunks) {
           const data: Record<string, unknown> = {};
@@ -1089,7 +1087,7 @@ function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
     } catch (e) { return fail(e); }
   });
 
-  // --- 19–22: COMPUTED INTELLIGENCE ENGINES (50-SUBREQUEST SAFE!) ---
+  // --- 19–22: COMPUTED INTELLIGENCE ENGINES ---
 
   server.tool("ig_full_audit_bundle", "One-shot executive audit (50-subrequest safe): profile + last N posts (default 12, max 15) with insights + Format Comparison + Top 5 vs Bottom 5 posts.", { ig_account_id: z.string().optional(), posts_to_analyze: z.number().int().min(5).max(15).optional() }, READ_ONLY, async ({ ig_account_id, posts_to_analyze }) => {
     try {
@@ -1252,7 +1250,7 @@ function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
     }
   );
 
-  // --- 27–30: GUARDED PUBLISH & ACTION TOOLS (Gemini prompts confirmation!) ---
+  // --- 27–30: GUARDED PUBLISH & ACTION TOOLS ---
 
   server.tool(
     "ig_publish_media",
@@ -1320,6 +1318,23 @@ function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
     } catch (e) { return fail(e); }
   });
 
+  // --- 31–39: ULTRAMCP V3.0 AUTOMATION, SALES BOT, REEL WATCH & LISTEN, SAFE AD CONTROLS ---
+  registerV3Tools(
+    server,
+    env,
+    () => {
+      const c = getClient();
+      return {
+        resolveAccount: (id) => c.resolveAccount(id),
+        request: (path, params, options) => c.request(path, params, options),
+        getTokenExpiresAt: () => props?.tokenExpiresAt || 0,
+        getDefaultAdAccountId: () => props?.adAccounts?.[0]?.adAccountId,
+      };
+    },
+    ok,
+    fail
+  );
+
   // --- 5 PRE-BUILT TEAM PROMPTS ---
 
   server.prompt("office_morning_brief", "Daily morning command center across all connected office Instagram accounts.", {}, () => ({
@@ -1346,7 +1361,7 @@ function createInstagramMcpServer(env: Env, props?: UserAuthProps): McpServer {
 }
 
 // ============================================================================
-// 6. CLOUDFLARE WORKER ENTRYPOINT (OAuth 2.1 + Streamable HTTP + Nightly Cron)
+// 6. CLOUDFLARE WORKER ENTRYPOINT (NEO ISOLATED + META WEBHOOK + OAUTH 2.1 + CRON)
 // ============================================================================
 
 const oauthProvider = new OAuthProvider({
@@ -1370,13 +1385,23 @@ const oauthProvider = new OAuthProvider({
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+
+    // 1) Completely isolated READ-ONLY NEO Island routes (zero access to @sarthakrealtor tools or OAuth)
+    if (pathname === "/neo-mcp" || pathname.startsWith("/neo/")) {
+      return handleNeoRequest(request, env);
+    }
+
+    // 2) UltraMCP V3.0 Meta Webhook (Post-Aware Comment Auto-DM + 24/7 DM Sales Bot)
+    if (pathname === "/webhook/meta") {
+      return handleMetaWebhook(request, env, ctx);
+    }
+
+    // 3) Existing OAuth 2.1 + /mcp (39 tools)
     return oauthProvider.fetch(request, env, ctx);
   },
 
-  /**
-   * Free Cloudflare Cron Trigger (runs nightly at 11:55 PM IST) to archive followers & expiring 24h Stories
-   * into free Cloudflare D1 for every registered office account.
-   */
+  // Free Cloudflare Cron Trigger (nightly at 11:55 PM IST): D1 snapshots + 10-day token expiry alert
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     if (!env.HISTORY_DB) return;
     await ensureD1Schema(env.HISTORY_DB);
@@ -1409,6 +1434,12 @@ export default {
       } catch {
         // Skip expired tokens cleanly without crashing other accounts
       }
+    }
+
+    try {
+      await checkTokenExpiryAlerts(env);
+    } catch {
+      // Non-fatal
     }
   },
 };
